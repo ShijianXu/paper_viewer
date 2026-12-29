@@ -1,12 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Document, Page, pdfjs } from 'react-pdf'
+import { Document, Page } from 'react-pdf'
 import 'react-pdf/dist/Page/TextLayer.css'
 import 'react-pdf/dist/Page/AnnotationLayer.css'
 import { HIGHLIGHT_COLORS, type HighlightColor, type PdfSelection } from './api'
 import { markItem, type CitationMatch, type ItemMarks } from './citations'
-
-// Must be set in the module that renders react-pdf components.
-pdfjs.GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).toString()
+import { pdfjsOptions } from './pdfjsSetup'
 
 /** Where a pane was in a paper, to come back there: the page at the top of the view, how far
  * down it (0–1), and the zoom. */
@@ -329,6 +327,7 @@ export default function PdfPane({
         onScroll={onScroll} onMouseUp={onMouseUp} onClick={onClick}>
         <Document
           file={url}
+          options={pdfjsOptions}
           onLoadSuccess={(pdf) => setNumPages(pdf.numPages)}
           loading={<div className="pdf-message">Loading PDF…</div>}
           error={<div className="pdf-message">Could not load the PDF.</div>}
