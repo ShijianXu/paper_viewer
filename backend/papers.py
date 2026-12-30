@@ -15,11 +15,15 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import httpx
+from pdfminer.high_level import extract_pages
+from pdfminer.layout import LTChar, LTContainer, LTTextLineHorizontal
 from pypdf import PdfReader
 
 from . import config, db, webpage
 
 log = logging.getLogger(__name__)
+# pdfminer warns about every font quirk it works around (e.g. a missing FontBBox).
+logging.getLogger("pdfminer").setLevel(logging.ERROR)
 
 MAX_PDF_BYTES = 100 * 1024 * 1024
 USER_AGENT = (
@@ -92,6 +96,43 @@ def restore_pdf_if_changed(session: dict) -> None:
             _restore_copy(folder / p["filename"], config.original_pdf(sid, p["num"]), p["sha256"])
 
 
+_CJK = re.compile(r"[\u3000-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]")
+
+
+def _largest_text(pdf: Path) -> str:
+    """The lines on page 1 that hold its largest text, top to bottom.
+
+    pdfminer rather than pypdf: CJK fonts are often embedded without a ToUnicode map, and only
+    pdfminer then falls back to the Adobe character collections (GB1, CNS1, Japan1, Korea1) that
+    the font names. pypdf returns glyph numbers as if they were characters.
+    """
+    lines: list[tuple[float, float, str]] = []  # (largest size, top y, text)
+
+    def walk(item):
+        if isinstance(item, LTTextLineHorizontal):
+            chars = [c for c in item if isinstance(c, LTChar) and c.get_text().strip()]
+            # Rotated text (e.g. the arXiv stamp in the margin) is skipped.
+            if chars and all(c.upright for c in chars):
+                lines.append((max(round(c.size, 1) for c in chars), item.y1, item.get_text()))
+        elif isinstance(item, LTContainer):
+            for child in item:
+                walk(child)
+
+    for page in extract_pages(pdf, maxpages=1):
+        walk(page)
+    if not lines:
+        return ""
+    # Whole lines, so titles in small caps (large initials, smaller letters) stay complete.
+    biggest = max(s for s, _, _ in lines)
+    title = ""
+    for _, _, text in sorted((ln for ln in lines if ln[0] == biggest), key=lambda ln: -ln[1]):
+        text = " ".join(text.split())
+        # A title wrapped between two CJK characters is joined without a space.
+        sep = "" if not title or (_CJK.match(title[-1]) and _CJK.match(text[:1])) else " "
+        title += sep + text
+    return title
+
+
 def paper_title(pdf: Path, filename: str) -> str:
     """Best guess at the paper title: PDF metadata, then the largest text on page 1."""
     try:
@@ -100,28 +141,9 @@ def paper_title(pdf: Path, filename: str) -> str:
         if 8 <= len(meta) <= 250 and not meta.lower().endswith((".pdf", ".doc", ".docx", ".tex")):
             return meta
 
-        pieces: list[tuple[float, float, str]] = []  # (size, baseline y, text)
-
-        def visit(text, cm, tm, font, size):
-            # Rendered size = font size scaled by the text and current matrices.
-            # Rotated text (e.g. the arXiv stamp in the margin) is skipped.
-            if abs(tm[1]) > 1e-3 or abs(tm[2]) > 1e-3:
-                return
-            scale = abs(tm[3] * cm[3]) or 1
-            y = cm[3] * tm[5] + cm[5]
-            if text.strip():
-                pieces.append((round(size * scale, 1), y, text))
-
-        reader.pages[0].extract_text(visitor_text=visit)
-        if pieces:
-            # The lines holding the largest text, with everything else on them
-            # (titles in small caps mix large initials with smaller letters).
-            biggest = max(s for s, _, _ in pieces)
-            lines = {round(y) for s, y, _ in pieces if s == biggest}
-            text = "".join(t for _, y, t in pieces if any(abs(y - ly) <= 2 for ly in lines))
-            title = " ".join(text.split())
-            if 8 <= len(title) <= 250:
-                return title
+        title = _largest_text(pdf)
+        if 8 <= len(title) <= 250:
+            return title
     except Exception:
         log.exception("could not read title from %s", pdf)
     return Path(filename).stem
